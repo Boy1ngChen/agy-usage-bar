@@ -2,6 +2,10 @@
 
 A lightweight, zero-dependency native macOS menu bar app that displays your live **Google Antigravity (`agy`)** quota usage — 5-hour rolling window and weekly limits for both Gemini and 3rd-party (Claude / GPT) model buckets.
 
+<p align="center">
+  <img src="assets/demo.gif" alt="agy-usage-bar macOS menu bar demo" width="760">
+</p>
+
 ## How it works
 
 1. `agy` ships an official [`statusLine`](https://antigravity.google/docs/cli/reference.md) hook that pipes live session and quota JSON to a local command whenever agent state updates.
