@@ -42,12 +42,28 @@ enum ThemeMode: String, CaseIterable {
         }
     }
 
-    func apply() {
+    var colorScheme: ColorScheme? {
         switch self {
-        case .auto:  NSApp.appearance = nil
-        case .dark:  NSApp.appearance = NSAppearance(named: .darkAqua)
-        case .light: NSApp.appearance = NSAppearance(named: .aqua)
+        case .auto:  return nil
+        case .dark:  return .dark
+        case .light: return .light
         }
+    }
+
+    var nsAppearance: NSAppearance? {
+        switch self {
+        case .auto:  return nil
+        case .dark:  return NSAppearance(named: .darkAqua)
+        case .light: return NSAppearance(named: .aqua)
+        }
+    }
+
+    func apply(menu: NSMenu? = nil, view: NSView? = nil) {
+        let app = nsAppearance
+        NSApp.appearance = app
+        menu?.appearance = app
+        view?.appearance = app
+        view?.window?.appearance = app
     }
 }
 
@@ -58,13 +74,14 @@ final class UsageStore: ObservableObject {
     @Published var theme: ThemeMode {
         didSet {
             UserDefaults.standard.set(theme.rawValue, forKey: "themeMode")
-            theme.apply()
+            onThemeChange?(theme)
         }
     }
 
     private let fileURL: URL
     private var timer: Timer?
     var onUpdate: (() -> Void)?
+    var onThemeChange: ((ThemeMode) -> Void)?
 
     init() {
         let saved = UserDefaults.standard.string(forKey: "themeMode") ?? "auto"
@@ -277,16 +294,17 @@ struct UsagePopoverView: View {
         }
         .padding(14)
         .frame(width: 320)
+        .preferredColorScheme(store.theme.colorScheme)
     }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var menu: NSMenu!
+    private var hostingView: NSHostingView<UsagePopoverView>!
     private let store = UsageStore()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        store.theme.apply()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.title = store.menuBarTitle
 
@@ -297,16 +315,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu = NSMenu()
         menu.delegate = self
-        let hostingView = NSHostingView(rootView: UsagePopoverView(store: store))
+        hostingView = NSHostingView(rootView: UsagePopoverView(store: store))
         hostingView.setFrameSize(hostingView.fittingSize)
         let item = NSMenuItem()
         item.view = hostingView
         menu.addItem(item)
         statusItem.menu = menu
+
+        store.theme.apply(menu: menu, view: hostingView)
+        store.onThemeChange = { [weak self] mode in
+            guard let self = self else { return }
+            mode.apply(menu: self.menu, view: self.hostingView)
+        }
     }
 
     func menuWillOpen(_ menu: NSMenu) {
         store.reload()
+        store.theme.apply(menu: menu, view: hostingView)
     }
 }
 
