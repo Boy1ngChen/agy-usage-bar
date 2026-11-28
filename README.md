@@ -6,6 +6,13 @@ A lightweight, zero-dependency native macOS menu bar app that displays your live
   <img src="assets/demo.gif" alt="agy-usage-bar macOS menu bar demo" width="760">
 </p>
 
+## Features
+
+- **Zero dependencies**: Single Swift/SwiftUI source file compiled with `swiftc` into a native `.app` bundle (no Electron, SwiftBar, or background Node/Python runtime).
+- **Live quota breakdown**: Displays 5-hour rolling window and weekly limits with reset countdowns for both **Gemini** and **3rd-Party (Claude / GPT)** buckets, plus active model and plan tier.
+- **Auto / Dark / Light themes**: Compact 3-icon switcher in the card footer (`◐` Follow System, `☾` Dark, `☀` Light), persisted across restarts.
+- **Non-intrusive**: Uses `agy`'s official `statusLine` hook with `stack_with_default: true`, keeping your default terminal status line untouched.
+
 ## How it works
 
 1. `agy` ships an official [`statusLine`](https://antigravity.google/docs/cli/reference.md) hook that pipes live session and quota JSON to a local command whenever agent state updates.
