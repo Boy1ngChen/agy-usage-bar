@@ -23,39 +23,44 @@ struct AgyUsagePayload: Decodable {
     let quota: [String: QuotaBucket]?
 }
 
-enum ThemeMode: String, CaseIterable {
+enum ThemeMode: String, CaseIterable, Identifiable {
     case auto, dark, light
+    var id: String { rawValue }
 
-    var label: String {
+    var symbol: String {
         switch self {
-        case .auto:  return "Auto"
+        case .auto:  return "circle.lefthalf.filled"
+        case .dark:  return "moon.fill"
+        case .light: return "sun.max.fill"
+        }
+    }
+
+    var helpText: String {
+        switch self {
+        case .auto:  return "Follow System"
         case .dark:  return "Dark"
         case .light: return "Light"
         }
     }
 
-    var next: ThemeMode {
+    static var systemIsDark: Bool {
+        UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark"
+    }
+
+    var resolvedIsDark: Bool {
         switch self {
-        case .auto:  return .dark
-        case .dark:  return .light
-        case .light: return .auto
+        case .auto:  return Self.systemIsDark
+        case .dark:  return true
+        case .light: return false
         }
     }
 
-    var colorScheme: ColorScheme? {
-        switch self {
-        case .auto:  return nil
-        case .dark:  return .dark
-        case .light: return .light
-        }
+    var colorScheme: ColorScheme {
+        resolvedIsDark ? .dark : .light
     }
 
     var nsAppearance: NSAppearance? {
-        switch self {
-        case .auto:  return nil
-        case .dark:  return NSAppearance(named: .darkAqua)
-        case .light: return NSAppearance(named: .aqua)
-        }
+        NSAppearance(named: resolvedIsDark ? .darkAqua : .aqua)
     }
 
     func apply(menu: NSMenu? = nil, view: NSView? = nil) {
@@ -77,6 +82,7 @@ final class UsageStore: ObservableObject {
             onThemeChange?(theme)
         }
     }
+    @Published var systemThemeTick: Int = 0
 
     private let fileURL: URL
     private var timer: Timer?
@@ -88,6 +94,17 @@ final class UsageStore: ObservableObject {
         theme = ThemeMode(rawValue: saved) ?? .auto
         fileURL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".cache/agy-usage.json")
+        DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("AppleInterfaceThemeChangedNotification"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self else { return }
+            self.systemThemeTick += 1
+            if self.theme == .auto {
+                self.onThemeChange?(.auto)
+            }
+        }
         reload()
         timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             self?.reload()
@@ -266,15 +283,37 @@ struct UsagePopoverView: View {
                 .background(Color.primary.opacity(0.05))
                 .cornerRadius(10)
 
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     Text(p.model?.display_name ?? "")
                         .font(.system(size: 11.5))
                         .foregroundColor(.secondary)
                         .lineLimit(1)
                     Spacer()
-                    Button(store.theme.label) { store.theme = store.theme.next }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                    HStack(spacing: 2) {
+                        ForEach(ThemeMode.allCases) { mode in
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    store.theme = mode
+                                }
+                            } label: {
+                                Image(systemName: mode.symbol)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .frame(width: 24, height: 20)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 5)
+                                            .fill(store.theme == mode ? Color.primary.opacity(0.16) : Color.clear)
+                                    )
+                                    .foregroundColor(store.theme == mode ? .primary : .secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help(mode.helpText)
+                        }
+                    }
+                    .padding(2)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7)
+                            .fill(Color.primary.opacity(0.06))
+                    )
                     Button("Quit") { NSApp.terminate(nil) }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
