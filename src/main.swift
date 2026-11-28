@@ -23,16 +23,52 @@ struct AgyUsagePayload: Decodable {
     let quota: [String: QuotaBucket]?
 }
 
+enum ThemeMode: String, CaseIterable {
+    case auto, dark, light
+
+    var label: String {
+        switch self {
+        case .auto:  return "Auto"
+        case .dark:  return "Dark"
+        case .light: return "Light"
+        }
+    }
+
+    var next: ThemeMode {
+        switch self {
+        case .auto:  return .dark
+        case .dark:  return .light
+        case .light: return .auto
+        }
+    }
+
+    func apply() {
+        switch self {
+        case .auto:  NSApp.appearance = nil
+        case .dark:  NSApp.appearance = NSAppearance(named: .darkAqua)
+        case .light: NSApp.appearance = NSAppearance(named: .aqua)
+        }
+    }
+}
+
 final class UsageStore: ObservableObject {
     @Published var payload: AgyUsagePayload?
     @Published var lastModified: Date?
     @Published var now: Date = Date()
+    @Published var theme: ThemeMode {
+        didSet {
+            UserDefaults.standard.set(theme.rawValue, forKey: "themeMode")
+            theme.apply()
+        }
+    }
 
     private let fileURL: URL
     private var timer: Timer?
     var onUpdate: (() -> Void)?
 
     init() {
+        let saved = UserDefaults.standard.string(forKey: "themeMode") ?? "auto"
+        theme = ThemeMode(rawValue: saved) ?? .auto
         fileURL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".cache/agy-usage.json")
         reload()
@@ -213,12 +249,15 @@ struct UsagePopoverView: View {
                 .background(Color.primary.opacity(0.05))
                 .cornerRadius(10)
 
-                HStack {
+                HStack(spacing: 6) {
                     Text(p.model?.display_name ?? "")
                         .font(.system(size: 11.5))
                         .foregroundColor(.secondary)
                         .lineLimit(1)
                     Spacer()
+                    Button(store.theme.label) { store.theme = store.theme.next }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     Button("Quit") { NSApp.terminate(nil) }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
@@ -247,6 +286,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let store = UsageStore()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        store.theme.apply()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.title = store.menuBarTitle
 
