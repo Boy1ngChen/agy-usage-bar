@@ -23,6 +23,29 @@ struct AgyUsagePayload: Decodable {
     let quota: [String: QuotaBucket]?
 }
 
+struct CliUsageResponse: Decodable {
+    let status: String?
+    let command: CliUsageCommand?
+}
+
+struct CliUsageCommand: Decodable {
+    let data: CliUsageData?
+}
+
+struct CliUsageData: Decodable {
+    let groups: [CliUsageGroup]?
+}
+
+struct CliUsageGroup: Decodable {
+    let buckets: [CliUsageBucket]?
+}
+
+struct CliUsageBucket: Decodable {
+    let id: String
+    let remaining_fraction: Double
+    let reset_time: String?
+}
+
 enum ThemeMode: String, CaseIterable, Identifiable {
     case auto, dark, light
     var id: String { rawValue }
@@ -74,7 +97,9 @@ enum ThemeMode: String, CaseIterable, Identifiable {
 
 final class UsageStore: ObservableObject {
     @Published var payload: AgyUsagePayload?
-    @Published var lastModified: Date?
+    @Published var quota: [String: QuotaBucket] = [:]
+    @Published var lastSynced: Date?
+    @Published var isRefreshing: Bool = false
     @Published var now: Date = Date()
     @Published var theme: ThemeMode {
         didSet {
@@ -85,7 +110,21 @@ final class UsageStore: ObservableObject {
     @Published var systemThemeTick: Int = 0
 
     private let fileURL: URL
-    private var timer: Timer?
+    private let isoFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+    private let isoFractionalFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    private var fileTimer: Timer?
+    private var pollTimer: Timer?
+    private var lastFileMod: Date?
+    private var triggeredExpiryKeys: Set<String> = []
+
     var onUpdate: (() -> Void)?
     var onThemeChange: ((ThemeMode) -> Void)?
 
@@ -94,6 +133,7 @@ final class UsageStore: ObservableObject {
         theme = ThemeMode(rawValue: saved) ?? .auto
         fileURL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".cache/agy-usage.json")
+
         DistributedNotificationCenter.default().addObserver(
             forName: NSNotification.Name("AppleInterfaceThemeChangedNotification"),
             object: nil,
@@ -105,13 +145,41 @@ final class UsageStore: ObservableObject {
                 self.onThemeChange?(.auto)
             }
         }
-        reload()
-        timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
-            self?.reload()
+
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.fetchFromCLI()
+        }
+
+        reloadFromFile()
+
+        let ft = Timer(timeInterval: 3.0, repeats: true) { [weak self] _ in
+            self?.tick()
+        }
+        RunLoop.main.add(ft, forMode: .common)
+        fileTimer = ft
+
+        let pt = Timer(timeInterval: 300.0, repeats: true) { [weak self] _ in
+            self?.fetchFromCLI()
+        }
+        RunLoop.main.add(pt, forMode: .common)
+        pollTimer = pt
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            self?.fetchFromCLI()
         }
     }
 
-    func reload() {
+    private func tick() {
+        reloadFromFile()
+        checkWindowExpiry()
+        onUpdate?()
+    }
+
+    func reloadFromFile() {
         now = Date()
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
               let mod = attrs[.modificationDate] as? Date,
@@ -119,30 +187,150 @@ final class UsageStore: ObservableObject {
               let decoded = try? JSONDecoder().decode(AgyUsagePayload.self, from: data) else {
             return
         }
-        lastModified = mod
+        let fileChanged = (lastFileMod == nil || mod > lastFileMod!)
+        lastFileMod = mod
         payload = decoded
+
+        if let fileQuota = decoded.quota,
+           (lastSynced == nil || mod > lastSynced! || (fileChanged && quota.isEmpty)) {
+            quota = fileQuota
+            lastSynced = mod
+            triggeredExpiryKeys.removeAll()
+        }
         onUpdate?()
     }
 
+    private func parseResetDate(_ iso: String?) -> Date? {
+        guard let iso = iso, !iso.hasPrefix("1970-01-01") else { return nil }
+        return isoFormatter.date(from: iso) ?? isoFractionalFormatter.date(from: iso)
+    }
+
+    private func isExpired(_ bucket: QuotaBucket) -> Bool {
+        guard let target = parseResetDate(bucket.reset_time) else { return false }
+        return target.timeIntervalSince(now) <= 0
+    }
+
+    private func checkWindowExpiry() {
+        var shouldFetch = false
+        for (key, bucket) in quota {
+            if isExpired(bucket) && bucket.remaining_fraction < 0.999 && !triggeredExpiryKeys.contains(key) {
+                triggeredExpiryKeys.insert(key)
+                shouldFetch = true
+            }
+        }
+        if shouldFetch {
+            fetchFromCLI()
+        }
+    }
+
+    private func findAgyExecutable() -> URL? {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let candidates = [
+            "\(home)/.local/bin/agy",
+            "/opt/homebrew/bin/agy",
+            "/usr/local/bin/agy"
+        ]
+        for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
+            return URL(fileURLWithPath: path)
+        }
+        return nil
+    }
+
+    func fetchFromCLI() {
+        guard !isRefreshing, let agyURL = findAgyExecutable() else { return }
+        isRefreshing = true
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self = self else { return }
+            let proc = Process()
+            proc.executableURL = agyURL
+            proc.arguments = ["usage", "--json"]
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            proc.standardOutput = outPipe
+            proc.standardError = errPipe
+
+            var timedOut = false
+            let killer = DispatchWorkItem {
+                if proc.isRunning {
+                    timedOut = true
+                    proc.terminate()
+                }
+            }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 60.0, execute: killer)
+
+            var parsedQuota: [String: QuotaBucket]? = nil
+            do {
+                try proc.run()
+                let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                proc.waitUntilExit()
+                killer.cancel()
+
+                if !timedOut && proc.terminationStatus == 0 {
+                    // Trim any leading non-JSON bytes if present
+                    let jsonData: Data
+                    if let brace = outData.firstIndex(of: UInt8(ascii: "{")) {
+                        jsonData = outData.subdata(in: brace..<outData.endIndex)
+                    } else {
+                        jsonData = outData
+                    }
+                    if let resp = try? JSONDecoder().decode(CliUsageResponse.self, from: jsonData),
+                       let groups = resp.command?.data?.groups {
+                        var fresh: [String: QuotaBucket] = [:]
+                        for g in groups {
+                            for b in g.buckets ?? [] {
+                                fresh[b.id] = QuotaBucket(
+                                    remaining_fraction: b.remaining_fraction,
+                                    reset_time: b.reset_time,
+                                    reset_in_seconds: nil
+                                )
+                            }
+                        }
+                        if !fresh.isEmpty {
+                            parsedQuota = fresh
+                        }
+                    }
+                }
+            } catch {
+                killer.cancel()
+            }
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                self.isRefreshing = false
+                self.now = Date()
+                if let fresh = parsedQuota {
+                    self.quota = fresh
+                    self.lastSynced = self.now
+                    self.triggeredExpiryKeys.removeAll()
+                }
+                self.onUpdate?()
+            }
+        }
+    }
+
+    var hasData: Bool {
+        payload != nil || !quota.isEmpty
+    }
+
     func usedPercent(for key: String) -> Int? {
-        guard let bucket = payload?.quota?[key] else { return nil }
+        guard let bucket = quota[key] else { return nil }
+        if isExpired(bucket) { return 0 }
         let used = max(0.0, min(1.0, 1.0 - bucket.remaining_fraction))
         return Int((used * 100.0).rounded())
     }
 
     func usedFraction(for key: String) -> Double {
-        guard let bucket = payload?.quota?[key] else { return 0 }
+        guard let bucket = quota[key] else { return 0 }
+        if isExpired(bucket) { return 0 }
         return max(0.0, min(1.0, 1.0 - bucket.remaining_fraction))
     }
 
     func resetText(for key: String) -> String {
-        guard let bucket = payload?.quota?[key],
-              let iso = bucket.reset_time,
-              !iso.hasPrefix("1970-01-01") else { return "idle" }
-        let fmt = ISO8601DateFormatter()
-        guard let target = fmt.date(from: iso) else { return "" }
+        guard let bucket = quota[key],
+              let target = parseResetDate(bucket.reset_time) else { return "idle" }
         let secs = Int(target.timeIntervalSince(now))
-        if secs <= 0 { return "resetting" }
+        if secs <= 0 { return "ready" }
         let days = secs / 86400
         let hours = (secs % 86400) / 3600
         let mins = (secs % 3600) / 60
@@ -152,7 +340,8 @@ final class UsageStore: ObservableObject {
     }
 
     var updatedAgoText: String {
-        guard let mod = lastModified else { return "Waiting for agy..." }
+        if isRefreshing { return "Refreshing..." }
+        guard let mod = lastSynced else { return "Waiting for agy..." }
         let secs = max(0, Int(now.timeIntervalSince(mod)))
         if secs < 60 { return "Updated \(secs)s ago" }
         let mins = secs / 60
@@ -212,23 +401,34 @@ struct UsagePopoverView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
+            HStack(spacing: 6) {
                 Text("✦ Antigravity")
                     .font(.system(size: 14, weight: .semibold))
                 Spacer()
                 Text(store.updatedAgoText)
                     .font(.system(size: 11.5))
                     .foregroundColor(.secondary)
+                Button {
+                    store.fetchFromCLI()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(store.isRefreshing ? .secondary.opacity(0.5) : .secondary)
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(.plain)
+                .disabled(store.isRefreshing)
+                .help("Refresh quota via agy usage")
             }
 
-            if let p = store.payload {
+            if store.hasData {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        Text(p.email ?? "Signed in")
+                        Text(store.payload?.email ?? "Signed in")
                             .font(.system(size: 12.5, weight: .medium))
                             .lineLimit(1)
                         Spacer()
-                        if let tier = p.plan_tier, !tier.isEmpty {
+                        if let tier = store.payload?.plan_tier, !tier.isEmpty {
                             Text(tier)
                                 .font(.system(size: 10.5, weight: .medium))
                                 .padding(.horizontal, 7)
@@ -284,7 +484,7 @@ struct UsagePopoverView: View {
                 .cornerRadius(10)
 
                 HStack(spacing: 8) {
-                    Text(p.model?.display_name ?? "")
+                    Text(store.payload?.model?.display_name ?? "")
                         .font(.system(size: 11.5))
                         .foregroundColor(.secondary)
                         .lineLimit(1)
@@ -319,7 +519,7 @@ struct UsagePopoverView: View {
                         .controlSize(.small)
                 }
             } else {
-                Text("Waiting for ~/.cache/agy-usage.json ...")
+                Text("Waiting for quota data...")
                     .font(.system(size: 12.5))
                     .foregroundColor(.secondary)
                     .padding(.vertical, 12)
@@ -369,7 +569,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuWillOpen(_ menu: NSMenu) {
-        store.reload()
+        store.reloadFromFile()
         store.theme.apply(menu: menu, view: hostingView)
     }
 }

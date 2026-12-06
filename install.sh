@@ -72,7 +72,13 @@ cat > "$PLIST" <<EOF
 </plist>
 EOF
 
-launchctl bootout "gui/$(id -u)/${BUNDLE_ID}" 2>/dev/null || true
+if launchctl print "gui/$(id -u)/${BUNDLE_ID}" >/dev/null 2>&1; then
+  launchctl bootout "gui/$(id -u)/${BUNDLE_ID}" 2>/dev/null || true
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    launchctl print "gui/$(id -u)/${BUNDLE_ID}" >/dev/null 2>&1 || break
+    sleep 0.3
+  done
+fi
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
 
 echo "Installed and started AgyUsageBar."
